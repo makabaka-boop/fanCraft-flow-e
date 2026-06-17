@@ -1,5 +1,8 @@
+from datetime import timedelta
+
 from django.contrib.auth.models import AbstractUser
 from django.db import models
+from django.utils import timezone
 
 
 class User(AbstractUser):
@@ -55,6 +58,19 @@ class WorkOrder(models.Model):
         (STATUS_SUSPENDED, '停用留置'),
     ]
 
+    PRIORITY_LOW = 'low'
+    PRIORITY_MEDIUM = 'medium'
+    PRIORITY_HIGH = 'high'
+    PRIORITY_CHOICES = [
+        (PRIORITY_LOW, '低'),
+        (PRIORITY_MEDIUM, '中'),
+        (PRIORITY_HIGH, '高'),
+    ]
+
+    PRIORITY_DAYS_MEDIUM = 3
+    PRIORITY_DAYS_HIGH = 7
+    HIGH_RISK_MATERIAL_HINGE_RATE_THRESHOLD = 0.3
+
     fan = models.ForeignKey(Fan, on_delete=models.CASCADE, related_name='work_orders', verbose_name='折扇')
     status = models.CharField('状态', max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
     craftsman = models.ForeignKey(
@@ -73,6 +89,13 @@ class WorkOrder(models.Model):
     reinspection_result = models.TextField('复检结果', blank=True, default='')
     delivery_note = models.TextField('交付说明', blank=True, default='')
     last_operation_summary = models.CharField('最近操作摘要', max_length=255, blank=True, default='')
+    reinspect_priority = models.CharField(
+        '复检优先级', max_length=10, choices=PRIORITY_CHOICES,
+        null=True, blank=True, default=None,
+    )
+    priority_manual = models.BooleanField('是否手动调整优先级', default=False)
+    priority_adjust_note = models.CharField('优先级调整说明', max_length=255, blank=True, default='')
+    priority_calculated_at = models.DateTimeField('优先级计算时间', null=True, blank=True)
     created_at = models.DateTimeField('创建时间', auto_now_add=True)
     updated_at = models.DateTimeField('更新时间', auto_now=True)
 
@@ -96,6 +119,73 @@ class WorkOrder(models.Model):
     def update_last_operation_summary(self, log):
         self.last_operation_summary = f'{log.get_action_type_display()}: {log.remark}' if log.remark else log.get_action_type_display()
         self.save(update_fields=['last_operation_summary', 'updated_at'])
+
+    def get_reinspect_wait_days(self):
+        if self.status not in (self.STATUS_REINSPECT, self.STATUS_REWORK):
+            return 0
+        ref_time = self.pressing_done or self.baking_start or self.entry_time or self.created_at
+        if not ref_time:
+            return 0
+        return (timezone.now() - ref_time).days
+
+    def get_material_hinge_issue_rate(self):
+        bone_material = self.fan.bone_material
+        total = WorkOrder.objects.filter(fan__bone_material=bone_material).count()
+        if total == 0:
+            return 0.0
+        hinge_count = WorkOrder.objects.filter(fan__bone_material=bone_material, hinge_loose=True).count()
+        return hinge_count / total
+
+    def calculate_reinspect_priority(self):
+        if self.status not in (self.STATUS_REINSPECT, self.STATUS_REWORK):
+            return None
+
+        score = 0
+        wait_days = self.get_reinspect_wait_days()
+
+        if wait_days >= self.PRIORITY_DAYS_HIGH:
+            score += 3
+        elif wait_days >= self.PRIORITY_DAYS_MEDIUM:
+            score += 2
+        else:
+            score += 1
+
+        if self.hinge_loose:
+            score += 2
+
+        if self.crack_note and self.crack_note.strip():
+            score += 2
+
+        hinge_rate = self.get_material_hinge_issue_rate()
+        if hinge_rate >= self.HIGH_RISK_MATERIAL_HINGE_RATE_THRESHOLD:
+            score += 2
+
+        if score >= 6:
+            return self.PRIORITY_HIGH
+        elif score >= 4:
+            return self.PRIORITY_MEDIUM
+        else:
+            return self.PRIORITY_LOW
+
+    def update_reinspect_priority(self, force=False):
+        if self.status not in (self.STATUS_REINSPECT, self.STATUS_REWORK):
+            self.reinspect_priority = None
+            self.priority_calculated_at = None
+            self.save(update_fields=['reinspect_priority', 'priority_calculated_at', 'updated_at'])
+            return
+
+        if self.priority_manual and not force:
+            return
+
+        priority = self.calculate_reinspect_priority()
+        if priority and priority != self.reinspect_priority:
+            self.reinspect_priority = priority
+            self.priority_manual = False
+            self.priority_calculated_at = timezone.now()
+            self.save(update_fields=[
+                'reinspect_priority', 'priority_manual',
+                'priority_calculated_at', 'updated_at',
+            ])
 
 
 class WorkOrderLog(models.Model):
