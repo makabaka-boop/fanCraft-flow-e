@@ -31,6 +31,8 @@ class WorkOrderSerializer(serializers.ModelSerializer):
     fan_number = serializers.CharField(source='fan.fan_number', read_only=True)
     craftsman_name = serializers.CharField(source='craftsman.username', read_only=True, default=None)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    reinspect_priority_display = serializers.CharField(source='get_reinspect_priority_display', read_only=True, default=None)
+    priority_adjusted_by_name = serializers.CharField(source='priority_adjusted_by.username', read_only=True, default=None)
 
     class Meta:
         model = WorkOrder
@@ -40,9 +42,15 @@ class WorkOrderSerializer(serializers.ModelSerializer):
             'entry_time', 'baking_start', 'pressing_done',
             'last_operation_summary',
             'hinge_adjustment', 'crack_note', 'reinspection_result', 'delivery_note',
+            'reinspect_priority', 'reinspect_priority_display',
+            'priority_manual', 'priority_adjust_note', 'priority_adjusted_at', 'priority_adjusted_by', 'priority_adjusted_by_name',
             'created_at', 'updated_at',
         ]
-        read_only_fields = ['id', 'created_at', 'updated_at']
+        read_only_fields = [
+            'id', 'created_at', 'updated_at',
+            'reinspect_priority', 'reinspect_priority_display',
+            'priority_manual', 'priority_adjust_note', 'priority_adjusted_at', 'priority_adjusted_by', 'priority_adjusted_by_name',
+        ]
 
 
 class WorkOrderLogSerializer(serializers.ModelSerializer):
@@ -79,6 +87,15 @@ class WorkOrderTransitionSerializer(serializers.Serializer):
     delivery_note = serializers.CharField(required=False, allow_blank=True, default='')
 
 
+class AdjustPrioritySerializer(serializers.Serializer):
+    priority = serializers.ChoiceField(choices=[
+        ('low', '低'),
+        ('medium', '中'),
+        ('high', '高'),
+    ])
+    adjust_note = serializers.CharField(required=True, allow_blank=False)
+
+
 class HighRiskMaterialSerializer(serializers.Serializer):
     bone_material = serializers.CharField()
     total_orders = serializers.IntegerField()
@@ -92,9 +109,15 @@ class PendingReinspectSerializer(serializers.Serializer):
     status = serializers.CharField()
     status_display = serializers.CharField()
     baking_station = serializers.CharField()
-    responsible_person_name = serializers.CharField()
+    responsible_person_name = serializers.CharField(allow_null=True, default=None)
     entry_time = serializers.DateTimeField()
     days_pending = serializers.IntegerField()
+    reinspect_priority = serializers.CharField(allow_null=True, default=None)
+    reinspect_priority_display = serializers.CharField(allow_null=True, default=None)
+    priority_manual = serializers.BooleanField(default=False)
+    hinge_loose = serializers.BooleanField(default=False)
+    has_crack_note = serializers.BooleanField(default=False)
+    bone_material = serializers.CharField()
 
 
 class StationTurnoverSerializer(serializers.Serializer):

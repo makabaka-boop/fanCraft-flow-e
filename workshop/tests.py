@@ -157,3 +157,176 @@ class WorkshopApiTests(APITestCase):
         alert_types = {item['alert_type'] for item in response.data}
         self.assertIn('reinspect_overdue', alert_types)
         self.assertIn('rework_no_conclusion', alert_types)
+
+    def test_priority_auto_calculated_when_entering_reinspect(self):
+        order = WorkOrder.objects.create(
+            fan=self.fan,
+            craftsman=self.craftsman,
+            status=WorkOrder.STATUS_BAKING,
+            entry_time=timezone.now(),
+            baking_start=timezone.now(),
+        )
+        self.client.force_authenticate(self.craftsman)
+
+        response = self.client.post(f'/api/work-orders/{order.id}/transition/', {
+            'action': 'finish_pressing',
+        })
+
+        order.refresh_from_db()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(order.status, WorkOrder.STATUS_REINSPECT)
+        self.assertIsNotNone(order.reinspect_priority)
+        self.assertIn(order.reinspect_priority, [
+            WorkOrder.PRIORITY_LOW, WorkOrder.PRIORITY_MEDIUM, WorkOrder.PRIORITY_HIGH
+        ])
+
+    def test_priority_calculation_with_hinge_loose_and_crack_note(self):
+        order = WorkOrder.objects.create(
+            fan=self.fan,
+            craftsman=self.craftsman,
+            status=WorkOrder.STATUS_REINSPECT,
+            entry_time=timezone.now(),
+            pressing_done=timezone.now(),
+            hinge_loose=True,
+            crack_note='扇面有小裂口',
+        )
+
+        priority = order.calculate_reinspect_priority()
+
+        self.assertEqual(priority, WorkOrder.PRIORITY_HIGH)
+
+    def test_work_order_filter_by_priority(self):
+        order_high = WorkOrder.objects.create(
+            fan=self.fan,
+            craftsman=self.craftsman,
+            status=WorkOrder.STATUS_REINSPECT,
+            entry_time=timezone.now(),
+            pressing_done=timezone.now() - timedelta(days=10),
+            hinge_loose=True,
+            crack_note='裂口严重',
+            reinspect_priority=WorkOrder.PRIORITY_HIGH,
+        )
+        fan2 = Fan.objects.create(
+            fan_number='FS-002',
+            bone_material='竹',
+            surface_type='纸面',
+            baking_station='A2',
+            responsible_person=self.craftsman,
+            maintenance_cycle=30,
+        )
+        order_low = WorkOrder.objects.create(
+            fan=fan2,
+            craftsman=self.craftsman,
+            status=WorkOrder.STATUS_REINSPECT,
+            entry_time=timezone.now(),
+            pressing_done=timezone.now(),
+            reinspect_priority=WorkOrder.PRIORITY_LOW,
+        )
+        self.client.force_authenticate(self.admin)
+
+        response = self.client.get('/api/work-orders/?reinspect_priority=high')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['count'], 1)
+        self.assertEqual(response.data['results'][0]['id'], order_high.id)
+        self.assertEqual(response.data['results'][0]['reinspect_priority'], 'high')
+
+    def test_pending_reinspect_report_includes_priority(self):
+        WorkOrder.objects.create(
+            fan=self.fan,
+            craftsman=self.craftsman,
+            status=WorkOrder.STATUS_REINSPECT,
+            entry_time=timezone.now(),
+            pressing_done=timezone.now() - timedelta(days=5),
+            hinge_loose=True,
+            crack_note='有裂口',
+        )
+        self.client.force_authenticate(self.admin)
+
+        response = self.client.get('/api/reports/pending-reinspect/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertGreater(len(response.data), 0)
+        self.assertIn('reinspect_priority', response.data[0])
+        self.assertIn('reinspect_priority_display', response.data[0])
+        self.assertIn('priority_manual', response.data[0])
+        self.assertIn('hinge_loose', response.data[0])
+        self.assertIn('has_crack_note', response.data[0])
+        self.assertIn('bone_material', response.data[0])
+
+    def test_admin_can_manually_adjust_priority(self):
+        order = WorkOrder.objects.create(
+            fan=self.fan,
+            craftsman=self.craftsman,
+            status=WorkOrder.STATUS_REINSPECT,
+            entry_time=timezone.now(),
+            pressing_done=timezone.now(),
+            reinspect_priority=WorkOrder.PRIORITY_LOW,
+        )
+        self.client.force_authenticate(self.admin)
+
+        response = self.client.post(f'/api/work-orders/{order.id}/adjust-priority/', {
+            'priority': 'high',
+            'adjust_note': '客户急需，需优先处理',
+        })
+
+        order.refresh_from_db()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(order.reinspect_priority, WorkOrder.PRIORITY_HIGH)
+        self.assertTrue(order.priority_manual)
+        self.assertEqual(order.priority_adjust_note, '客户急需，需优先处理')
+        self.assertIsNotNone(order.priority_adjusted_at)
+        self.assertEqual(order.priority_adjusted_by, self.admin)
+
+    def test_craftsman_cannot_adjust_priority(self):
+        order = WorkOrder.objects.create(
+            fan=self.fan,
+            craftsman=self.craftsman,
+            status=WorkOrder.STATUS_REINSPECT,
+            entry_time=timezone.now(),
+            pressing_done=timezone.now(),
+            reinspect_priority=WorkOrder.PRIORITY_LOW,
+        )
+        self.client.force_authenticate(self.craftsman)
+
+        response = self.client.post(f'/api/work-orders/{order.id}/adjust-priority/', {
+            'priority': 'high',
+            'adjust_note': '想调高优先级',
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_manual_priority_not_overridden_by_auto_calc(self):
+        order = WorkOrder.objects.create(
+            fan=self.fan,
+            craftsman=self.craftsman,
+            status=WorkOrder.STATUS_REINSPECT,
+            entry_time=timezone.now(),
+            pressing_done=timezone.now(),
+            reinspect_priority=WorkOrder.PRIORITY_HIGH,
+            priority_manual=True,
+        )
+
+        result = order.update_reinspect_priority(force=False)
+
+        order.refresh_from_db()
+        self.assertEqual(result, WorkOrder.PRIORITY_HIGH)
+        self.assertTrue(order.priority_manual)
+
+    def test_alerts_include_priority_summary(self):
+        WorkOrder.objects.create(
+            fan=self.fan,
+            craftsman=self.craftsman,
+            status=WorkOrder.STATUS_REINSPECT,
+            entry_time=timezone.now(),
+            pressing_done=timezone.now() - timedelta(days=10),
+            hinge_loose=True,
+            crack_note='严重裂口',
+            reinspect_priority=WorkOrder.PRIORITY_HIGH,
+        )
+        self.client.force_authenticate(self.admin)
+
+        response = self.client.get('/api/alerts/')
+
+        alert_types = {item['alert_type'] for item in response.data}
+        self.assertIn('high_priority_reinspect', alert_types)
