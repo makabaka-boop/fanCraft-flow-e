@@ -31,6 +31,12 @@ class WorkOrderSerializer(serializers.ModelSerializer):
     fan_number = serializers.CharField(source='fan.fan_number', read_only=True)
     craftsman_name = serializers.CharField(source='craftsman.username', read_only=True, default=None)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    reinspection_priority_display = serializers.CharField(
+        source='get_reinspection_priority_display', read_only=True, default=''
+    )
+    priority_updated_by_name = serializers.CharField(
+        source='priority_updated_by.username', read_only=True, default=None
+    )
 
     class Meta:
         model = WorkOrder
@@ -40,9 +46,17 @@ class WorkOrderSerializer(serializers.ModelSerializer):
             'entry_time', 'baking_start', 'pressing_done',
             'last_operation_summary',
             'hinge_adjustment', 'crack_note', 'reinspection_result', 'delivery_note',
+            'reinspection_priority', 'reinspection_priority_display',
+            'priority_manual', 'priority_note',
+            'priority_updated_at', 'priority_updated_by', 'priority_updated_by_name',
             'created_at', 'updated_at',
         ]
-        read_only_fields = ['id', 'created_at', 'updated_at']
+        read_only_fields = [
+            'id', 'created_at', 'updated_at',
+            'reinspection_priority', 'reinspection_priority_display',
+            'priority_manual', 'priority_note',
+            'priority_updated_at', 'priority_updated_by', 'priority_updated_by_name',
+        ]
 
 
 class WorkOrderLogSerializer(serializers.ModelSerializer):
@@ -95,6 +109,9 @@ class PendingReinspectSerializer(serializers.Serializer):
     responsible_person_name = serializers.CharField()
     entry_time = serializers.DateTimeField()
     days_pending = serializers.IntegerField()
+    reinspection_priority = serializers.CharField()
+    reinspection_priority_display = serializers.CharField()
+    priority_manual = serializers.BooleanField()
 
 
 class StationTurnoverSerializer(serializers.Serializer):
@@ -110,3 +127,14 @@ class AlertSerializer(serializers.Serializer):
     details = serializers.CharField()
     related_fan_number = serializers.CharField(allow_null=True, default=None)
     related_order_id = serializers.IntegerField(allow_null=True, default=None)
+    priority = serializers.CharField(allow_null=True, default=None)
+    priority_display = serializers.CharField(allow_null=True, default=None)
+
+
+class UpdatePrioritySerializer(serializers.Serializer):
+    priority = serializers.ChoiceField(choices=[
+        ('low', '低'),
+        ('medium', '中'),
+        ('high', '高'),
+    ])
+    note = serializers.CharField(required=False, allow_blank=True, default='')
