@@ -31,6 +31,8 @@ class WorkOrderSerializer(serializers.ModelSerializer):
     fan_number = serializers.CharField(source='fan.fan_number', read_only=True)
     craftsman_name = serializers.CharField(source='craftsman.username', read_only=True, default=None)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    reinspect_priority_display = serializers.CharField(source='get_reinspect_priority_display', read_only=True, default='')
+    priority_adjusted_by_name = serializers.CharField(source='priority_adjusted_by.username', read_only=True, default=None)
 
     class Meta:
         model = WorkOrder
@@ -40,6 +42,9 @@ class WorkOrderSerializer(serializers.ModelSerializer):
             'entry_time', 'baking_start', 'pressing_done',
             'last_operation_summary',
             'hinge_adjustment', 'crack_note', 'reinspection_result', 'delivery_note',
+            'reinspect_priority', 'reinspect_priority_display',
+            'priority_adjusted_by', 'priority_adjusted_by_name',
+            'priority_adjusted_at', 'priority_adjustment_note',
             'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
@@ -86,6 +91,11 @@ class HighRiskMaterialSerializer(serializers.Serializer):
     hinge_issue_rate = serializers.FloatField()
 
 
+class PriorityAdjustSerializer(serializers.Serializer):
+    reinspect_priority = serializers.ChoiceField(choices=['low', 'medium', 'high'])
+    priority_adjustment_note = serializers.CharField(required=True, allow_blank=False)
+
+
 class PendingReinspectSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     fan_number = serializers.CharField()
@@ -95,6 +105,8 @@ class PendingReinspectSerializer(serializers.Serializer):
     responsible_person_name = serializers.CharField()
     entry_time = serializers.DateTimeField()
     days_pending = serializers.IntegerField()
+    reinspect_priority = serializers.CharField()
+    reinspect_priority_display = serializers.CharField()
 
 
 class StationTurnoverSerializer(serializers.Serializer):
@@ -110,3 +122,5 @@ class AlertSerializer(serializers.Serializer):
     details = serializers.CharField()
     related_fan_number = serializers.CharField(allow_null=True, default=None)
     related_order_id = serializers.IntegerField(allow_null=True, default=None)
+    reinspect_priority = serializers.CharField(allow_null=True, default=None)
+    reinspect_priority_display = serializers.CharField(allow_null=True, default=None)

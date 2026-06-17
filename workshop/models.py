@@ -1,5 +1,6 @@
 from django.contrib.auth.models import AbstractUser
 from django.db import models
+from django.utils import timezone
 
 
 class User(AbstractUser):
@@ -55,6 +56,15 @@ class WorkOrder(models.Model):
         (STATUS_SUSPENDED, '停用留置'),
     ]
 
+    PRIORITY_LOW = 'low'
+    PRIORITY_MEDIUM = 'medium'
+    PRIORITY_HIGH = 'high'
+    PRIORITY_CHOICES = [
+        (PRIORITY_LOW, '低'),
+        (PRIORITY_MEDIUM, '中'),
+        (PRIORITY_HIGH, '高'),
+    ]
+
     fan = models.ForeignKey(Fan, on_delete=models.CASCADE, related_name='work_orders', verbose_name='折扇')
     status = models.CharField('状态', max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
     craftsman = models.ForeignKey(
@@ -73,6 +83,13 @@ class WorkOrder(models.Model):
     reinspection_result = models.TextField('复检结果', blank=True, default='')
     delivery_note = models.TextField('交付说明', blank=True, default='')
     last_operation_summary = models.CharField('最近操作摘要', max_length=255, blank=True, default='')
+    reinspect_priority = models.CharField('复检优先级', max_length=10, choices=PRIORITY_CHOICES, blank=True, default='')
+    priority_adjusted_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='adjusted_priority_orders', verbose_name='优先级调整人',
+    )
+    priority_adjusted_at = models.DateTimeField('优先级调整时间', null=True, blank=True)
+    priority_adjustment_note = models.TextField('优先级调整说明', blank=True, default='')
     created_at = models.DateTimeField('创建时间', auto_now_add=True)
     updated_at = models.DateTimeField('更新时间', auto_now=True)
 
@@ -138,3 +155,53 @@ class WorkOrderLog(models.Model):
 
     def __str__(self):
         return f'{self.work_order}-{self.get_action_type_display()}'
+
+
+def calculate_reinspect_priority(order):
+    if order.status not in (WorkOrder.STATUS_REINSPECT, WorkOrder.STATUS_REWORK):
+        return ''
+
+    now = timezone.now()
+    ref_time = order.pressing_done or order.baking_start or order.entry_time or order.created_at
+    waiting_days = (now - ref_time).days if ref_time else 0
+    maintenance_cycle = order.fan.maintenance_cycle if order.fan else 90
+
+    has_hinge_loose = order.hinge_loose
+    has_crack_note = bool(order.crack_note and order.crack_note.strip())
+
+    is_high_risk_material = False
+    if order.fan and order.fan.bone_material:
+        from django.db.models import Count
+        material_stats = WorkOrder.objects.filter(
+            fan__bone_material=order.fan.bone_material
+        ).aggregate(
+            total=Count('id'),
+            hinge_count=Count('id', filter=models.Q(hinge_loose=True)),
+        )
+        total = material_stats['total'] or 0
+        hinge_count = material_stats['hinge_count'] or 0
+        if total > 0 and (hinge_count / total) >= 0.3:
+            is_high_risk_material = True
+
+    score = 0
+    if waiting_days > maintenance_cycle:
+        score += 3
+    elif waiting_days > maintenance_cycle * 0.5:
+        score += 1
+
+    if has_hinge_loose:
+        score += 2
+    if has_crack_note:
+        score += 2
+    if is_high_risk_material:
+        score += 2
+
+    if has_hinge_loose and has_crack_note:
+        score += 2
+
+    if score >= 5:
+        return WorkOrder.PRIORITY_HIGH
+    elif score >= 3:
+        return WorkOrder.PRIORITY_MEDIUM
+    else:
+        return WorkOrder.PRIORITY_LOW

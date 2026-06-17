@@ -8,12 +8,13 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from drf_spectacular.utils import extend_schema
 
-from .models import User, Fan, WorkOrder, WorkOrderLog
+from .models import User, Fan, WorkOrder, WorkOrderLog, calculate_reinspect_priority
 from .serializers import (
     UserSerializer, FanSerializer, WorkOrderSerializer, WorkOrderDetailSerializer,
     WorkOrderLogSerializer,
     WorkOrderTransitionSerializer, HighRiskMaterialSerializer,
     PendingReinspectSerializer, StationTurnoverSerializer, AlertSerializer,
+    PriorityAdjustSerializer,
 )
 
 
@@ -76,6 +77,8 @@ class WorkOrderViewSet(viewsets.ModelViewSet):
             qs = qs.filter(created_at__date__gte=params['date_from'])
         if params.get('date_to'):
             qs = qs.filter(created_at__date__lte=params['date_to'])
+        if params.get('reinspect_priority'):
+            qs = qs.filter(reinspect_priority=params['reinspect_priority'])
         return qs
 
     def get_permissions(self):
@@ -159,6 +162,7 @@ class WorkOrderViewSet(viewsets.ModelViewSet):
         elif action_type == 'finish_pressing':
             order.status = WorkOrder.STATUS_REINSPECT
             order.pressing_done = timezone.now()
+            order.reinspect_priority = calculate_reinspect_priority(order)
 
         elif action_type == 'adjust_hinge':
             order.hinge_adjustment = ser.validated_data.get('hinge_adjustment', '') or order.hinge_adjustment
@@ -180,6 +184,7 @@ class WorkOrderViewSet(viewsets.ModelViewSet):
             order.status = WorkOrder.STATUS_REINSPECT
             order.reinspection_result = reinspection_result
             order.reinspection_updated_at = timezone.now()
+            order.reinspect_priority = calculate_reinspect_priority(order)
 
         elif action_type == 'deliver':
             reinspection_result = ser.validated_data.get('reinspection_result', '') or order.reinspection_result
@@ -193,6 +198,33 @@ class WorkOrderViewSet(viewsets.ModelViewSet):
             order.reinspection_updated_at = timezone.now()
 
         order.save()
+        return Response(WorkOrderSerializer(order).data)
+
+    @extend_schema(
+        request=PriorityAdjustSerializer,
+        responses={200: WorkOrderSerializer},
+        description='管理员手动调整工单复检优先级',
+    )
+    @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated, IsAdmin])
+    def adjust_priority(self, request, pk=None):
+        order = self.get_object()
+        if order.status not in (WorkOrder.STATUS_REINSPECT, WorkOrder.STATUS_REWORK):
+            return Response(
+                {'detail': '仅待复检或返修中的工单可调整优先级'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        ser = PriorityAdjustSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+
+        order.reinspect_priority = ser.validated_data['reinspect_priority']
+        order.priority_adjusted_by = request.user
+        order.priority_adjusted_at = timezone.now()
+        order.priority_adjustment_note = ser.validated_data['priority_adjustment_note']
+        order.save(update_fields=[
+            'reinspect_priority', 'priority_adjusted_by',
+            'priority_adjusted_at', 'priority_adjustment_note', 'updated_at',
+        ])
         return Response(WorkOrderSerializer(order).data)
 
 
@@ -250,11 +282,19 @@ def pending_reinspect_list(request):
         status=WorkOrder.STATUS_REINSPECT
     ).select_related('fan', 'fan__responsible_person')
 
+    if request.query_params.get('reinspect_priority'):
+        orders = orders.filter(reinspect_priority=request.query_params['reinspect_priority'])
+
     result = []
     now = timezone.now()
     for order in orders:
         ref_time = order.pressing_done or order.baking_start or order.entry_time or order.created_at
         days = (now - ref_time).days if ref_time else 0
+
+        if not order.reinspect_priority:
+            order.reinspect_priority = calculate_reinspect_priority(order)
+            order.save(update_fields=['reinspect_priority', 'updated_at'])
+
         result.append({
             'id': order.id,
             'fan_number': order.fan.fan_number,
@@ -266,6 +306,8 @@ def pending_reinspect_list(request):
             ),
             'entry_time': order.entry_time,
             'days_pending': days,
+            'reinspect_priority': order.reinspect_priority,
+            'reinspect_priority_display': order.get_reinspect_priority_display(),
         })
     return Response(PendingReinspectSerializer(result, many=True).data)
 
@@ -337,6 +379,8 @@ def auto_alerts(request):
                 'details': f"材质 {item['fan__bone_material']} 合页松动率达 {rate:.0%}，超过 30% 阈值",
                 'related_fan_number': None,
                 'related_order_id': None,
+                'reinspect_priority': None,
+                'reinspect_priority_display': None,
             })
 
     reinspect_orders = WorkOrder.objects.filter(
@@ -346,11 +390,15 @@ def auto_alerts(request):
     for order in reinspect_orders:
         ref_time = order.pressing_done or order.baking_start or order.entry_time or order.created_at
         if ref_time and (now - ref_time).days > order.fan.maintenance_cycle:
+            priority = order.reinspect_priority or calculate_reinspect_priority(order)
+            priority_display = dict(WorkOrder.PRIORITY_CHOICES).get(priority, '')
             alerts.append({
                 'alert_type': 'reinspect_overdue',
-                'details': f"折扇 {order.fan.fan_number} 复检已超期 {(now - ref_time).days} 天（保养周期 {order.fan.maintenance_cycle} 天）",
+                'details': f"折扇 {order.fan.fan_number} 复检已超期 {(now - ref_time).days} 天（保养周期 {order.fan.maintenance_cycle} 天），优先级：{priority_display}",
                 'related_fan_number': order.fan.fan_number,
                 'related_order_id': order.id,
+                'reinspect_priority': priority,
+                'reinspect_priority_display': priority_display,
             })
 
     active_statuses = [
@@ -368,6 +416,8 @@ def auto_alerts(request):
                 'details': f"工位 {station} 积压 {len(orders)} 个活跃工单",
                 'related_fan_number': None,
                 'related_order_id': None,
+                'reinspect_priority': None,
+                'reinspect_priority_display': None,
             })
 
     rework_no_conclusion = WorkOrder.objects.filter(
@@ -377,12 +427,31 @@ def auto_alerts(request):
         if not order.reinspection_updated_at or (
             order.rework_started_at and order.reinspection_updated_at < order.rework_started_at
         ):
+            priority = order.reinspect_priority or calculate_reinspect_priority(order)
+            priority_display = dict(WorkOrder.PRIORITY_CHOICES).get(priority, '')
             alerts.append({
                 'alert_type': 'rework_no_conclusion',
-                'details': f"折扇 {order.fan.fan_number} 返修后未更新复检结论或交付说明",
+                'details': f"折扇 {order.fan.fan_number} 返修后未更新复检结论或交付说明，优先级：{priority_display}",
                 'related_fan_number': order.fan.fan_number,
                 'related_order_id': order.id,
+                'reinspect_priority': priority,
+                'reinspect_priority_display': priority_display,
             })
+
+    high_priority_orders = WorkOrder.objects.filter(
+        status=WorkOrder.STATUS_REINSPECT,
+        reinspect_priority=WorkOrder.PRIORITY_HIGH,
+    ).select_related('fan')
+    for order in high_priority_orders:
+        priority_display = order.get_reinspect_priority_display()
+        alerts.append({
+            'alert_type': 'high_priority_reinspect',
+            'details': f"折扇 {order.fan.fan_number} 待复检工单为高优先级，请优先处理",
+            'related_fan_number': order.fan.fan_number,
+            'related_order_id': order.id,
+            'reinspect_priority': WorkOrder.PRIORITY_HIGH,
+            'reinspect_priority_display': priority_display,
+        })
 
     return Response(AlertSerializer(alerts, many=True).data)
 
