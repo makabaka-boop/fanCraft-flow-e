@@ -17,10 +17,10 @@ class FanAdmin(admin.ModelAdmin):
 
 @admin.register(WorkOrder)
 class WorkOrderAdmin(admin.ModelAdmin):
-    list_display = ['id', 'fan', 'status', 'craftsman', 'last_operation_summary', 'entry_time', 'created_at']
-    list_filter = ['status']
+    list_display = ['id', 'fan', 'status', 'craftsman', 'reinspect_priority', 'last_operation_summary', 'entry_time', 'created_at']
+    list_filter = ['status', 'reinspect_priority']
     search_fields = ['fan__fan_number']
-    readonly_fields = ['last_operation_summary']
+    readonly_fields = ['last_operation_summary', 'priority_adjusted_by', 'priority_adjusted_at']
 
 
 @admin.register(WorkOrderLog)
